@@ -58,6 +58,9 @@ Depending on the specific hardware sub-model/revision of your inverter, the manu
 > **⚠️ WARNING — Do NOT connect `VCC`:** The `VCC` pins on the inverter's RJ45 port typically output **12V** (used to power external Wi-Fi dongles). Leave `VCC` disconnected (`NC`) when wiring to your MAX3232, or you will damage your converter and ESP32! Power your MAX3232 strictly from the ESP32's `3V3` pin.
 
 #### Interface Sub-Models & Pin Definitions
+To find which variation your inverter is, if it was provided with the wifi dongle (called RWB1), you can look into its label as it contains the variation printed on it:
+
+![Wiring Setup](images/RWB1.png)
 
 | Sub-Model | Interface | PIN 1 | PIN 2 | PIN 3 | PIN 4 | PIN 5 | PIN 6 | PIN 7 | PIN 8 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
