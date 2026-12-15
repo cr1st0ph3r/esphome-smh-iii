@@ -1,0 +1,315 @@
+esphome:
+  name: easun-smh-iii
+  friendly_name: EASun SMH III
+
+esp32:
+  variant: esp32
+  framework:
+    type: esp-idf
+    
+time:
+  - platform: homeassistant
+    id: ha_time
+
+ota:
+  - platform: esphome
+    
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# Configures ESP32 Hardware UART2 for the MAX3232 board
+uart:
+  - id: uart_inverter
+    tx_pin: GPIO17
+    rx_pin: GPIO16
+    baud_rate: 2400
+    
+api:
+
+# Configures logger level and specific component overrides
+logger:
+  level: VERBOSE
+  logs:
+    pipsolar: VERBOSE
+    uart: VERBOSE
+# Native Voltronic / Axpert PIP inverter integration
+pipsolar:
+  - id: my_inverter
+    uart_id: uart_inverter
+    
+# Persistent storage for energy consumed since last charge
+globals:
+  - id: energy_consumed_accumulated
+    type: float
+    restore_value: yes
+    initial_value: '0.0'
+    
+# Sensor Entities Exposed to Home Assistant
+sensor:
+  # --- AC Grid Input ---
+  - platform: pipsolar
+    pipsolar_id: my_inverter
+    grid_voltage:
+      name: "Grid Voltage"
+      unit_of_measurement: "V"
+      accuracy_decimals: 1
+      filters:
+        - filter_out: nan
+    grid_frequency:
+      name: "Grid Frequency"
+      unit_of_measurement: "Hz"
+      accuracy_decimals: 1
+      filters:
+        - filter_out: nan
+
+  # --- AC Output & Load ---
+  - platform: pipsolar
+    pipsolar_id: my_inverter
+    ac_output_voltage:
+      name: "AC Output Voltage"
+      unit_of_measurement: "V"
+      accuracy_decimals: 1
+      filters:
+        - filter_out: nan
+    ac_output_frequency:
+      name: "AC Output Frequency"
+      unit_of_measurement: "Hz"
+      accuracy_decimals: 1
+      filters:
+        - filter_out: nan
+    ac_output_active_power:
+      name: "AC Output Active Power"
+      unit_of_measurement: "W"
+      accuracy_decimals: 0
+      device_class: power
+      filters:
+        - filter_out: nan
+    ac_output_apparent_power:
+      name: "AC Output Apparent Power"
+      unit_of_measurement: "VA"
+      accuracy_decimals: 0
+      filters:
+        - filter_out: nan
+    output_load_percent:
+      name: "Inverter Load Percentage"
+      unit_of_measurement: "%"
+      accuracy_decimals: 0
+      filters:
+        - filter_out: nan
+
+ # --- Battery System ---
+  - platform: pipsolar
+    pipsolar_id: my_inverter
+    battery_voltage:
+      name: "Battery Voltage"
+      id: battery_voltage
+      unit_of_measurement: "V"
+      accuracy_decimals: 2
+      device_class: voltage
+      filters:
+        - filter_out: nan
+    battery_capacity_percent:
+      name: "Battery State of Charge"
+      unit_of_measurement: "%"
+      accuracy_decimals: 0
+      device_class: battery
+      filters:
+        - filter_out: nan
+    battery_charging_current:
+      name: "Battery Charging Current"
+      id: battery_charging_current
+      unit_of_measurement: "A"
+      accuracy_decimals: 1
+      filters:
+        - filter_out: nan
+    battery_discharge_current:
+      name: "Battery Discharge Current"
+      id: battery_discharge_current
+      unit_of_measurement: "A"
+      accuracy_decimals: 1
+      filters:
+        - filter_out: nan
+# --- Real LiFePO4 State of Correction Sensor ---
+  - platform: template
+    name: "Real Battery State of Charge"
+    id: real_battery_soc
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float v = id(battery_voltage).state;
+      if (isnan(v)) return {};
+      
+      // Voltage-to-SoC lookup table for 8S LiFePO4 (Descending order)
+      std::vector<std::pair<float, float>> curve = {
+        {27.2, 100.0},
+        {26.8, 90.0},
+        {26.6, 80.0},
+        {26.4, 70.0},
+        {26.2, 60.0},
+        {26.0, 50.0},
+        {25.8, 40.0},
+        {25.6, 30.0},
+        {25.5, 25.0},
+        {25.0, 20.0},
+        {24.0, 10.0},
+        {20.0, 0.0}
+      };
+
+      if (v >= curve.front().first) return 100.0;
+      if (v <= curve.back().first) return 0.0;
+
+      for (size_t i = 0; i < curve.size() - 1; ++i) {
+        if (v <= curve[i].first && v >= curve[i+1].first) {
+          float v_high = curve[i].first;
+          float v_low = curve[i+1].first;
+          float soc_high = curve[i].second;
+          float soc_low = curve[i+1].second;
+          return soc_low + (v - v_low) * (soc_high - soc_low) / (v_high - v_low);
+        }
+      }
+      return 0.0;
+# ... (keep your existing sensors)
+
+  # --- Energy Discharged Since Last Charge Event ---
+  - platform: template
+    name: "Battery Energy Discharged Since Charge"
+    id: battery_energy_discharged_since_charge
+    unit_of_measurement: "Wh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+    update_interval: 5s
+    lambda: |-
+      float charge_curr = id(battery_charging_current).state;
+      float discharge_pwr = id(battery_discharge_power).state;
+
+      // Reset counter to 0 when charging starts (adjust threshold 0.5 if needed)
+      if (!isnan(charge_curr) && charge_curr > 0.5) {
+        id(energy_consumed_accumulated) = 0.0;
+      } 
+      // Otherwise, accumulate discharge energy over time (5s interval = 5/3600 hours)
+      else if (!isnan(discharge_pwr) && discharge_pwr > 0.0) {
+        id(energy_consumed_accumulated) += discharge_pwr * (5.0 / 3600.0);
+      }
+      
+      return id(energy_consumed_accumulated);
+      
+  # --- Solar / Photovoltaic ---
+  - platform: pipsolar
+    pipsolar_id: my_inverter
+    pv_input_voltage:
+      name: "PV Array Input Voltage"
+      id: pv_input_voltage
+      unit_of_measurement: "V"
+      accuracy_decimals: 1
+      device_class: voltage
+      filters:
+        - filter_out: nan
+
+    # PV Charging Current going into the battery bank
+    pv_input_current_for_battery:
+      name: "PV Charging Current"
+      id: pv_charging_current
+      unit_of_measurement: "A"
+      accuracy_decimals: 1
+      device_class: current
+      filters:
+        - filter_out: nan
+
+    # Total PV Power coming from the MPPT controller
+    pv_charging_power:
+      name: "PV Input Power"
+      id: pv_input_power
+      unit_of_measurement: "W"
+      accuracy_decimals: 0
+      device_class: power
+      filters:
+        - filter_out: nan
+            
+    # Calculated PV Array Current (High Voltage Side)
+  - platform: template
+    name: "PV Input Current"
+    id: pv_input_current
+    unit_of_measurement: "A"
+    accuracy_decimals: 1
+    device_class: current
+    state_class: measurement
+    lambda: |-
+      if (id(pv_input_power).state > 0 && id(pv_input_voltage).state > 0) {
+        return id(pv_input_power).state / id(pv_input_voltage).state;
+      }
+      return 0.0;
+
+    # --- Cumulative Daily PV Energy Yield ---
+  - platform: total_daily_energy
+    name: "PV Energy Production Daily"
+    id: pv_energy_production_daily
+    power_id: pv_input_power
+    unit_of_measurement: Wh
+    state_class: total_increasing
+    device_class: energy
+    accuracy_decimals: 1
+
+  # --- System Temperature ---
+  - platform: pipsolar
+    pipsolar_id: my_inverter
+    inverter_heat_sink_temperature:
+      name: "Inverter Temperature"
+      unit_of_measurement: "°C"
+      accuracy_decimals: 0
+      device_class: temperature
+      filters:
+        - filter_out: nan
+
+  # 1. Calculate Power into the Battery (Watts)
+  - platform: template
+    name: "Battery Charge Power"
+    id: battery_charge_power
+    unit_of_measurement: W
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+    lambda: |-
+       return id(battery_voltage).state * id(battery_charging_current).state;
+
+  # 2. Calculate Power out of the Battery (Watts)
+  - platform: template
+    name: "Battery Discharge Power"
+    id: battery_discharge_power
+    unit_of_measurement: W
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+    lambda: |-
+      return id(battery_voltage).state * id(battery_discharge_current).state;
+
+  # 3. Integrate Charge Power into Cumulative Energy (Wh)
+  - platform: total_daily_energy
+    name: "Battery Energy Charged"
+    id: battery_energy_charged
+    power_id: battery_charge_power
+    unit_of_measurement: Wh
+    state_class: total_increasing
+    device_class: energy
+    accuracy_decimals: 3
+
+  # 4. Integrate Discharge Power into Cumulative Energy (Wh)
+  - platform: total_daily_energy
+    name: "Battery Energy Discharged"
+    id: battery_energy_discharged
+    power_id: battery_discharge_power
+    unit_of_measurement: Wh
+    state_class: total_increasing
+    device_class: energy
+    accuracy_decimals: 3   
+
+# Text Sensors for Operational State
+text_sensor:
+  - platform: pipsolar
+    pipsolar_id: my_inverter
+    device_mode:
+      name: "Inverter Mode"  # Displays: Line, Battery, Standby, Fault, etc.
